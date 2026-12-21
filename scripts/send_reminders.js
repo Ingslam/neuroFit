@@ -4,8 +4,8 @@
  * Логика:
  * 1. Загружает пользователей из Supabase (reminders_enabled = true).
  * 2. Игнорирует веб-тестеров (username = web_tester), незарегистрированные tg_id и тех, кто уже завершил программу.
- * 3. Считает локальное время каждого атлета (tz_offset_min, по умолчанию UTC+3 / Москва) и проверяет 18:00.
- * 4. Не отправляет уведомление, если сегодня уже отмечена тренировка (last_workout_date) или уже было напоминание.
+ * 3. Считает локальное время каждого атлета (tz_offset_min, по умолчанию UTC+3 / Москва) и отправляет в окне 18:00–21:59 (защита от задержек и пропусков cron в GitHub Actions).
+ * 4. Не отправляет уведомление, если сегодня уже отмечена тренировка (last_workout_date) или уже было напоминание (last_reminder_date).
  * 5. При блокировке бота пользователем (403 / blocked / chat not found) автоматически отключает reminders_enabled.
  *
  * Запуск: node scripts/send_reminders.js
@@ -18,7 +18,11 @@ const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABA
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
 const MINI_APP_URL = process.env.MINI_APP_URL || "https://ingslam.github.io/neuroFit/";
 const TARGET_HOUR = Number.isFinite(Number(process.env.REMINDER_HOUR)) ? Number(process.env.REMINDER_HOUR) : 18;
+const WINDOW_END_HOUR = Number.isFinite(Number(process.env.REMINDER_WINDOW_END))
+  ? Number(process.env.REMINDER_WINDOW_END)
+  : 21;
 const FORCE_SEND = process.env.FORCE_SEND === "1";
+const DRY_RUN = process.env.DRY_RUN === "1";
 const STRICT_BOT_TOKEN = process.env.STRICT_BOT_TOKEN === "1";
 
 const WORKOUT_DAYS_BY_PLAN = {
@@ -28,7 +32,8 @@ const WORKOUT_DAYS_BY_PLAN = {
 };
 
 function getLocalClock(tzOffsetMin) {
-  const offset = typeof tzOffsetMin === "number" && Number.isFinite(tzOffsetMin) ? tzOffsetMin : 180;
+  const parsed = tzOffsetMin != null ? Number(tzOffsetMin) : NaN;
+  const offset = Number.isFinite(parsed) ? parsed : 180;
   const local = new Date(Date.now() + offset * 60_000);
   return {
     day: local.getUTCDay(), // 0 = Вс .. 6 = Сб
@@ -48,13 +53,16 @@ function supabaseHeaders(extra = {}) {
 
 async function patchUser(tgId, patch) {
   try {
-    await fetch(`${SUPABASE_URL}/rest/v1/neurofit_users?tg_id=eq.${tgId}`, {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/neurofit_users?tg_id=eq.${tgId}`, {
       method: "PATCH",
       headers: supabaseHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(patch),
     });
-  } catch {
-    /* тихо игнорируем, если политика RLS или колонка ещё не настроены */
+    if (!res.ok) {
+      console.warn(`Не удалось обновить пользователя ${tgId} в Supabase: HTTP ${res.status}`);
+    }
+  } catch (err) {
+    console.warn(`Ошибка обновления пользователя ${tgId} в Supabase:`, err.message);
   }
 }
 
@@ -72,7 +80,9 @@ async function run() {
     console.warn("[NeuroFit Reminders] Используется клиентский ключ вместо SUPABASE_SERVICE_ROLE_KEY.");
   }
 
-  console.log(`[NeuroFit Reminders] Запуск проверки (FORCE_SEND=${FORCE_SEND ? 1 : 0}).`);
+  console.log(
+    `[NeuroFit Reminders] Запуск проверки (FORCE_SEND=${FORCE_SEND ? 1 : 0}, DRY_RUN=${DRY_RUN ? 1 : 0}, окно=${TARGET_HOUR}:00–${WINDOW_END_HOUR}:59).`
+  );
 
   try {
     const res = await fetch(`${SUPABASE_URL}/rest/v1/neurofit_users?reminders_enabled=eq.true&select=*`, {
@@ -91,6 +101,7 @@ async function run() {
     let sentCount = 0;
     let skippedDoneToday = 0;
     let skippedTimezone = 0;
+    let skippedOffDay = 0;
 
     for (const u of users) {
       if (!u.tg_id || u.tg_id === 0) continue;
@@ -99,13 +110,16 @@ async function run() {
 
       const { day, hour, dateStr } = getLocalClock(u.tz_offset_min);
 
-      if (!FORCE_SEND && hour !== TARGET_HOUR) {
+      if (!FORCE_SEND && (hour < TARGET_HOUR || hour > WINDOW_END_HOUR)) {
         skippedTimezone++;
         continue;
       }
 
       const planDays = WORKOUT_DAYS_BY_PLAN[u.plan_days] ? u.plan_days : 3;
-      if (!WORKOUT_DAYS_BY_PLAN[planDays].has(day)) continue;
+      if (!WORKOUT_DAYS_BY_PLAN[planDays].has(day)) {
+        skippedOffDay++;
+        continue;
+      }
 
       if (u.last_workout_date === dateStr || u.last_reminder_date === dateStr) {
         skippedDoneToday++;
@@ -118,7 +132,7 @@ async function run() {
         `Привет, ${name}! Сегодня день тренировки (Неделя ${week}).\n\n` +
         `Программа готова: 35–40 минут работы — и ты ещё на шаг ближе к цели.`;
 
-      if (BOT_TOKEN && !BOT_TOKEN.includes("ТВОЙ_ТОКЕН")) {
+      if (!DRY_RUN && BOT_TOKEN && !BOT_TOKEN.includes("ТВОЙ_ТОКЕН")) {
         try {
           const tgRes = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
             method: "POST",
@@ -151,13 +165,14 @@ async function run() {
           console.error(`Ошибка отправки пользователю ${u.tg_id}:`, err.message);
         }
       } else {
-        console.log(`[Тест] Уведомление для @${u.username || u.tg_id}: "${text.replace(/\n+/g, " ")}"`);
+        const tag = DRY_RUN ? "[Dry Run]" : "[Тест]";
+        console.log(`${tag} Уведомление для @${u.username || u.tg_id}: "${text.replace(/\n+/g, " ")}"`);
         sentCount++;
       }
     }
 
     console.log(
-      `[NeuroFit Reminders] Завершено. Отправлено: ${sentCount}, пропущено (уже закрыта/напомнено): ${skippedDoneToday}, не в 18:00 по локальному времени: ${skippedTimezone}.`
+      `[NeuroFit Reminders] Завершено. Отправлено: ${sentCount}, пропущено (уже закрыта/напомнено): ${skippedDoneToday}, не тренировочный день: ${skippedOffDay}, вне окна ${TARGET_HOUR}:00–${WINDOW_END_HOUR}:59: ${skippedTimezone}.`
     );
   } catch (err) {
     console.error("Ошибка выполнения скрипта:", err);
