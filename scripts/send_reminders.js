@@ -31,6 +31,19 @@ const WORKOUT_DAYS_BY_PLAN = {
   4: new Set([1, 2, 4, 6]), // Пн, Вт, Чт, Сб
 };
 
+function escapeHtml(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function formatGreetingName(raw) {
+  const clean = String(raw || "").trim();
+  if (!clean || !/\p{L}/u.test(clean)) return "";
+  return escapeHtml(clean);
+}
+
 function getLocalClock(tzOffsetMin) {
   const parsed = tzOffsetMin != null ? Number(tzOffsetMin) : NaN;
   const offset = Number.isFinite(parsed) ? parsed : 180;
@@ -126,11 +139,13 @@ async function run() {
         continue;
       }
 
-      const name = u.first_name || "Атлет";
+      const name = formatGreetingName(u.first_name);
       const week = u.current_week || 1;
+      const heading = name ? `${name}, сегодня день тренировки` : "Сегодня день тренировки";
       const text =
-        `Привет, ${name}! Сегодня день тренировки (Неделя ${week}).\n\n` +
-        `Программа готова: 35–40 минут работы — и ты ещё на шаг ближе к цели.`;
+        `<b>${heading}</b>\n\n` +
+        `Неделя ${week} — программа готова, сессия займёт 35–40 минут.\n` +
+        `Откройте трекер, чтобы отметить подходы и рабочие веса.`;
 
       if (!DRY_RUN && BOT_TOKEN && !BOT_TOKEN.includes("ТВОЙ_ТОКЕН")) {
         try {
@@ -140,6 +155,7 @@ async function run() {
             body: JSON.stringify({
               chat_id: u.tg_id,
               text,
+              parse_mode: "HTML",
               reply_markup: {
                 inline_keyboard: [[{ text: "Открыть тренировку", web_app: { url: MINI_APP_URL } }]],
               },
